@@ -28,6 +28,7 @@ from capa.features.extractors.ts.query import (
     TemplateQueryBinding,
 )
 from capa.features.extractors.ts.tools import LANGUAGE_TOOLKITS, BaseNamespace, CSharpNamespace, LanguageToolkit
+from capa.features.extractors.ts.autodetect import Encoding
 
 _RE_CSHARP_PAGE = re.compile(rb'@ .*Page Language\s*=\s*"C#".*', re.IGNORECASE)
 _RE_ASPX_IMPORT_DIRECTIVE = re.compile(rb"@\s*Import Namespace=", re.IGNORECASE)
@@ -40,22 +41,27 @@ class TreeSitterBaseEngine:
     language: str
     query: QueryBinding
     tree: Tree
+    encoding: Encoding
 
-    def __init__(self, language: str, buf: bytes):
+    def __init__(self, language: str, buf: bytes, encoding: Optional[Encoding] = None):
         self.language = language
         self.query = BINDINGS[language]
         self.buf = buf
+        self.encoding = encoding or capa.features.extractors.ts.autodetect.detect_encoding(buf)
         self.tree = self.parse()
 
     def parse(self) -> Tree:
         parser = Parser(self.query.language)
-        return parser.parse(self.buf)
+        return parser.parse(self.buf, encoding=self.encoding)
 
     def get_byte_range(self, node: Node) -> bytes:
         return self.buf[node.start_byte : node.end_byte]
 
     def get_str(self, node: Node) -> str:
-        return self.get_byte_range(node).decode("utf-8")
+        # scripts may hold arbitrary bytes, such as obfuscated payloads, so never raise here.
+        return self.get_byte_range(node).decode(
+            capa.features.extractors.ts.autodetect.PYTHON_CODECS[self.encoding], errors="replace"
+        )
 
     def get_address(self, node: Node) -> FileOffsetRangeAddress:
         return FileOffsetRangeAddress(node.start_byte, node.end_byte)
@@ -93,8 +99,9 @@ class TreeSitterExtractorEngine(TreeSitterBaseEngine):
         buf: bytes,
         buf_offset: int = 0,
         additional_namespaces: set[BaseNamespace] | None = None,
+        encoding: Optional[Encoding] = None,
     ):
-        super().__init__(language, buf)
+        super().__init__(language, buf, encoding)
         self.buf_offset = buf_offset
         self.language_toolkit = LANGUAGE_TOOLKITS[language]
 
@@ -195,8 +202,8 @@ class TreeSitterTemplateEngine(TreeSitterBaseEngine):
     embedded_language: str
     namespaces: set[BaseNamespace]
 
-    def __init__(self, buf: bytes):
-        super().__init__(LANG_TEM, buf)
+    def __init__(self, buf: bytes, encoding: Optional[Encoding] = None):
+        super().__init__(LANG_TEM, buf, encoding)
         self.embedded_language = self.identify_language()
         self.language_toolkit = LANGUAGE_TOOLKITS[self.embedded_language]
         self.namespaces = set(self.get_namespaces())
@@ -215,6 +222,7 @@ class TreeSitterTemplateEngine(TreeSitterBaseEngine):
                     self.get_byte_range(node),
                     node.start_byte,
                     self.namespaces,
+                    self.encoding,
                 )
             else:
                 raise ValueError(f"parsing of {self.embedded_language} is not supported")
@@ -259,8 +267,8 @@ class TreeSitterHTMLEngine(TreeSitterBaseEngine):
     query: HTMLQueryBinding
     namespaces: set[BaseNamespace]
 
-    def __init__(self, buf: bytes, namespaces: set[BaseNamespace] | None = None):
-        super().__init__(LANG_HTML, buf)
+    def __init__(self, buf: bytes, namespaces: set[BaseNamespace] | None = None, encoding: Optional[Encoding] = None):
+        super().__init__(LANG_HTML, buf, encoding)
         self.namespaces = namespaces if namespaces is not None else set()
 
     def get_scripts(self) -> Iterator[Node]:
@@ -288,7 +296,9 @@ class TreeSitterHTMLEngine(TreeSitterBaseEngine):
             # TODO(EdoardoAllegrini): support JS
             # https://github.com/mandiant/capa/issues/1092
             if language == LANG_CS:
-                yield TreeSitterExtractorEngine(language, self.get_byte_range(node), node.start_byte, self.namespaces)
+                yield TreeSitterExtractorEngine(
+                    language, self.get_byte_range(node), node.start_byte, self.namespaces, self.encoding
+                )
 
     def identify_language(self, node: Node) -> str:
         for att_node in self.get_attributes(node):
