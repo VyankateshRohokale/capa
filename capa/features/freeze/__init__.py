@@ -340,7 +340,12 @@ class Freeze(BaseModel):
     flavor: Literal["static", "dynamic"]
     extractor: Extractor
     features: Features
-    model_config = ConfigDict(populate_by_name=True)
+    # pydantic serializes NaN and infinity as null by default, which cannot be loaded again.
+    # write them as the JSON constants NaN, Infinity and -Infinity instead.
+    # NumberFeature.number is Union[int, float], and for that field type pydantic uses the setting
+    # of the model being dumped, so it must be set here and not on NumberFeature.
+    # see: https://github.com/mandiant/capa/issues/3271
+    model_config = ConfigDict(populate_by_name=True, ser_json_inf_nan="constants")
 
 
 def dumps_static(extractor: StaticFeatureExtractor, reproducible: bool = False) -> str:

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import textwrap
 from pathlib import Path
 
@@ -166,6 +167,51 @@ def test_freeze_dump_omits_absent_description():
     # features without a description must not serialize as "description": null
     # see: https://github.com/mandiant/capa/issues/3100
     assert '"description":null' not in capa.features.freeze.dumps_static(EXTRACTOR)
+
+
+def test_freeze_non_finite_numbers_roundtrip():
+    # NaN and infinity must survive a freeze round trip, they used to be written as null and could not be loaded
+    # see: https://github.com/mandiant/capa/issues/3271
+    addr = AbsoluteVirtualAddress(0x401000)
+    extractor = capa.features.extractors.null.NullStaticFeatureExtractor(
+        base_address=addr,
+        sample_hashes=EXTRACTOR.get_sample_hashes(),
+        global_features=[],
+        file_features=[],
+        functions={
+            addr: capa.features.extractors.null.FunctionFeatures(
+                features=[],
+                basic_blocks={
+                    addr: capa.features.extractors.null.BasicBlockFeatures(
+                        features=[],
+                        instructions={
+                            addr: capa.features.extractors.null.InstructionFeatures(
+                                features=[
+                                    (addr, capa.features.insn.Number(float("nan"))),
+                                    (addr, capa.features.insn.Number(float("inf"))),
+                                    (addr, capa.features.insn.Number(float("-inf"))),
+                                ],
+                            ),
+                        },
+                    ),
+                },
+            ),
+        },
+    )
+
+    reanimated = capa.features.freeze.loads_static(capa.features.freeze.dumps_static(extractor))
+
+    values = []
+    for fh in reanimated.get_functions():
+        for bbh in reanimated.get_basic_blocks(fh):
+            for ih in reanimated.get_instructions(fh, bbh):
+                for feature, _ in reanimated.extract_insn_features(fh, bbh, ih):
+                    values.append(feature.value)
+
+    assert len(values) == 3
+    assert any(math.isnan(v) for v in values)
+    assert float("inf") in values
+    assert float("-inf") in values
 
 
 def roundtrip_feature(feature):
